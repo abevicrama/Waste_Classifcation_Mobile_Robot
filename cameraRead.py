@@ -337,8 +337,6 @@ def handle_video_frame(data):
             _, buffer = cv2.imencode('.jpg', vis_img)
             mask_base64 = base64.b64encode(buffer).decode('utf-8')
             socketio.emit('mask_update', mask_base64)
-            # Re-emit the raw frame data for other python scripts to consume (throttled to save bandwidth)
-            socketio.emit('raw_frame', data)
         
     except Exception as e:
         print(f"Error: {e}")
@@ -366,3 +364,4 @@ if __name__ == '__main__':
          socketio.run(app, **kwargs)
     except Exception as e:
          print(f"Startup Error: {e}")
+
