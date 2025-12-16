@@ -12,8 +12,8 @@ LEFT_IN2_PIN = 18
 
 # RIGHT MOTOR PINS
 ENB_PIN = 13       
-RIGHT_IN3_PIN = 27 
-RIGHT_IN4_PIN = 22 
+RIGHT_IN3_PIN = 22 
+RIGHT_IN4_PIN = 27 
 
 # Initialize the individual Motor objects
 left_motor = Motor(forward=LEFT_IN1_PIN, backward=LEFT_IN2_PIN, enable=ENA_PIN)

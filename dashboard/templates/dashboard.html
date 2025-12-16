@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Robot Dashboard</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.0.1/socket.io.js"></script>
+    <style>
+        body {
+            background-color: #1a1a1a;
+            color: #e0e0e0;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            margin: 0;
+            padding: 20px;
+            display: flex;
+            justify-content: center;
+            height: 100vh;
+            box-sizing: border-box;
+        }
+
+        .dashboard-container {
+            border: 4px solid #000;
+            border-radius: 20px;
+            padding: 20px;
+            width: 95%;
+            max-width: 1400px;
+            background-color: #252525;
+            display: flex;
+            flex-direction: column;
+            position: relative;
+        }
+
+        .header {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+            margin-bottom: 20px;
+        }
+
+        .title {
+            font-size: 2.5em;
+            font-weight: bold;
+            color: #ffffff;
+            margin: 0;
+        }
+
+        .status-panel {
+            text-align: right;
+            font-size: 1.1em;
+            color: #cccccc;
+        }
+
+        .status-item {
+            margin-bottom: 5px;
+        }
+
+        .main-content {
+            display: flex;
+            justify-content: space-between; /* Spread them out */
+            align-items: flex-start;
+            flex-grow: 1;
+            gap: 10px;
+        }
+
+        .video-box {
+            background-color: #000;
+            border: 3px solid #000;
+            border-radius: 15px;
+            width: 32%; /* Fit 3 in a row */
+            aspect-ratio: 4/3;
+            position: relative;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            overflow: hidden;
+        }
+
+        .video-box img {
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+        }
+
+        .video-label {
+            position: absolute;
+            top: 10px;
+            left: 10px; /* Move label to top-left to not obstruct view */
+            transform: none;
+            color: #ccc;
+            background-color: rgba(0,0,0,0.5);
+            padding: 5px;
+            font-size: 1em;
+            z-index: 2;
+            pointer-events: none;
+        }
+        
+        .video-box img {
+            z-index: 1;
+            position: relative;
+        }
+
+        .data-panel {
+            margin-top: 20px;
+            display: flex;
+            flex-direction: row; /* Horizontal data panel */
+            justify-content: center;
+            gap: 30px;
+            font-size: 1.3em;
+            width: 100%;
+            padding-left: 0;
+        }
+
+        .data-row {
+            display: flex;
+            gap: 10px;
+        }
+
+        .highlight {
+            font-weight: bold;
+            color: #fff;
+        }
+        
+        .connected { color: #00ff00; }
+        .disconnected { color: #ff0000; }
+
+    </style>
+</head>
+<body>
+
+    <div class="dashboard-container">
+        <!-- Header -->
+        <div class="header">
+            <h1 class="title">Robot Dashboard</h1>
+            <div class="status-panel">
+                <div class="status-item">camera: <span id="camera-status" class="disconnected">connecting...</span></div>
+                <div class="status-item">Operation time: <span id="op-time">00:00:00</span></div>
+            </div>
+        </div>
+
+        <!-- Main Content (Video Streams) -->
+        <div class="main-content">
+            <!-- 1. Raw / Clean Input -->
+            <div class="video-box">
+                <div class="video-label">Raw Camera</div>
+                <img id="raw-feed" src="" alt="Waiting for Raw Feed...">
+            </div>
+
+            <!-- 2. Detection Output (With Boxes) -->
+            <div class="video-box">
+                <div class="video-label">Waste Detection</div>
+                <img id="video-feed" src="" alt="Waiting for Detections...">
+            </div>
+
+            <!-- 3. HSV Output -->
+            <div class="video-box">
+                <div class="video-label">Path/HSV</div>
+                <img id="hsv-feed" src="" alt="Waiting for HSV...">
+            </div>
+        </div>
+
+        <!-- Bottom Data Panel -->
+        <div class="data-panel">
+            <div class="data-row">Waste detection: <span id="waste-status" class="highlight">no</span></div>
+            <div class="data-row">Bin count: <span id="bin-count" class="highlight">0</span></div>
+            <div class="data-row">Bin Detection: <span id="bin-status" class="highlight">no</span></div>
+            <div class="data-row" style="font-size: 0.8em; color: #888;">ID: <span id="socket-id">-</span></div>
+        </div>
+    </div>
+
+    <script>
+        // Connect to the MAIN server on port 5000
+        // Use the same hostname as the dashboard (localhost or 127.0.0.1)
+        const robot_host = 'https://' + window.location.hostname + ':5000';
+        console.log("Connecting to Robot at: " + robot_host);
+
+        const socket = io(robot_host, {
+            transports: ['websocket', 'polling'],
+            secure: true,
+            rejectUnauthorized: false
+        });
+
+        const camStatus = document.getElementById('camera-status');
+        
+        socket.on('connect_error', (err) => {
+            console.error("Connection Error:", err);
+            camStatus.innerText = "Error: " + err.message;
+            camStatus.className = "disconnected";
+            camStatus.style.color = "orange";
+            
+            // ALWAYS show link for self-signed certs
+            camStatus.innerHTML += `<br><a href="${robot_host}" target="_blank" style="color:cyan; font-weight:bold; text-decoration:underline;">CLICK HERE TO TRUST CERTIFICATE</a>`;
+        });
+
+        const opTime = document.getElementById('op-time');
+        const rawFeed = document.getElementById('raw-feed');
+        const videoFeed = document.getElementById('video-feed');
+        const hsvFeed = document.getElementById('hsv-feed');
+        const wasteStatus = document.getElementById('waste-status');
+        const binCount = document.getElementById('bin-count');
+        const binStatus = document.getElementById('bin-status');
+        const socketId = document.getElementById('socket-id');
+
+        let startTime = Date.now();
+
+        // Update Operation Time
+        setInterval(() => {
+            const diff = Date.now() - startTime;
+            const secs = Math.floor(diff / 1000) % 60;
+            const mins = Math.floor(diff / 1000 / 60) % 60;
+            const hrs = Math.floor(diff / 1000 / 60 / 60);
+            opTime.innerText = `${hrs.toString().padStart(2, '0')}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+        }, 1000);
+
+        socket.on('connect', () => {
+            console.log("Connected to Robot Server");
+            camStatus.innerText = "connected";
+            camStatus.className = "connected";
+            socketId.innerText = socket.id;
+        });
+
+        socket.on('disconnect', () => {
+            console.log("Disconnected from Robot Server");
+            camStatus.innerText = "disconnected";
+            camStatus.className = "disconnected";
+        });
+
+        // Listen for new Dashboard events
+        socket.on('dashboard_update', (data) => {
+            wasteStatus.innerText = data.waste_detected ? "YES" : "no";
+            wasteStatus.style.color = data.waste_detected ? "#ff0000" : "#fff";
+            
+            binCount.innerText = data.bin_count;
+            
+            binStatus.innerText = data.bin_detected ? "YES" : "no";
+            binStatus.style.color = data.bin_detected ? "#00ff00" : "#fff";
+        });
+
+        // Receiving Raw (Clean) Video Feed
+        socket.on('raw_video_feed', (data_url) => {
+            rawFeed.src = data_url;
+        });
+
+        // Receiving Detection Feed (With Boxes)
+        socket.on('video_feed', (data_url) => {
+            videoFeed.src = data_url;
+        });
+
+        // Receiving HSV/Processed Feed
+        socket.on('hsv_frame', (data_url) => {
+            hsvFeed.src = data_url;
+        });
+
+    </script>
+</body>
+</html>
