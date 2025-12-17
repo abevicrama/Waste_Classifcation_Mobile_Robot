@@ -1,110 +1,275 @@
-import waste_position
 import cv2
-from qr import _read_image, detect_and_decode_qr
-# import ultrasonic_sensor
-import arm_controller as arm
+import time
+import threading
+import numpy as np
 
-
-
-waste_hange = False
-
-def check_bin_by_qr(detections):
-    for det in detections:
-        deta = det.get("data", "")
-        print(f"Detected QR Code Data: {deta}")
-        waste_put_in_bin(deta)
-        
-        
-def waste_put_in_bin(deta):
-    if waste_hange == True:
-        if deta == "waste 1":
-        # put the waste handling code here
-            print("Handling waste 1")
-        elif deta == "waste 2":
-        # put the waste handling code here
-            print("Handling waste 2")
-        elif deta == "waste 3":
-        # put the waste handling code here
-            print("Handling waste 3")
-        elif deta == "waste 4":
-            # put the waste handling code here
-            print("Handling waste 4")
-        else:
-            print("No specific waste handling code for this QR code.")
-    else:
-        #go back to normal operation to search for waste
-        print("Resuming normal operation.")
-
-
+# --- MODULE IMPORTS ---
 try:
-    #get ultrasonic sensor data
-    #ultrasonic_data = ultrasonic_sensor.get_distance()
-    #print("Ultrasonic Sensor Data:", ultrasonic_data)
-    ultrasonic_data = 12
-      # Example flag for waste handling
-    
-    
-    if ultrasonic_data < 20:  # example threshold in cm
-        print("Object too close! Stopping robot.")
-        # Code to stop the robot would go here
-        
-        try:
-            # get camera 
-
-            # Read the image
-            qr_box = cv2.imread("Untitled.png")
-            detections = detect_and_decode_qr(qr_box)
-            if detections:
-                check_bin_by_qr(detections)
-            else:
-                print("No QR codes detected.")
-                
-        except Exception as e:
-            print(f"Error reading image or detecting QR code: {e}")
-    
+    import arm_controller as arm
+    HAS_ARM = True
 except ImportError:
-    print("Ultrasonic sensor module not found.")
+    HAS_ARM = False
+    print("[Main] Arm module not found.")
 
-   # returns a BGR numpy array
-qr_contents = _read_image("Untitled.png")
+import qr
+from waste_position import WasteDetector
+from map_manager import map_manager
 
-#print(qr_contents)
+# --- CONFIGURATION ---
+class Config:
+    PI_IP = "10.66.239.1"
+    PIN_LIDAR_SERVO = 25
+    PIN_ULTRA_TRIG = 23
+    PIN_ULTRA_ECHO = 24
+    SAFE_DIST = 40.0 # cm
 
+config = Config()
 
-
-
-
-"""Run YOLO on one frame, compute center percentage, rotate arm stage."""
-dets = waste_position.run_model_on_one_frame()
-det = dets[0] if dets else None
-
-def calculate_center_xyxy(xyxy):
-    x_min, y_min, x_max, y_max = xyxy
-    center_x = (x_min + x_max) / 2
-    center_y = (y_min + y_max) / 2
-    return center_x, center_y    
-    
-def persentage_position(det):
-    img_width = det.get("img_width")
-    img_height = det.get("img_height")
-    xyxy = det.get("xyxy")
-    center_x, center_y = calculate_center_xyxy(xyxy)
-    perc_x = (center_x / img_width) * 100
-    perc_y = (center_y / img_height) * 100
-    return perc_x, perc_y
-
-p_x, p_y = persentage_position(det) if det else (50.0, 50.0)
-print(f"Object center (%): x={p_x:.2f}%, y={p_y:.2f}%")
-
-# Rotate base stage to p_x percentage relative to baseline (~30°)
+# --- HARDWARE INIT ---
+IS_HARDWARE_READY = False
 try:
-    arm.setup()
-    applied_val = arm.rotate_stage_percent(p_x)
-    print(f"Applied base servo value: {applied_val:.2f}")
+    from gpiozero import Servo, DistanceSensor, Motor
+    from gpiozero.pins.pigpio import PiGPIOFactory
+    
+    factory = PiGPIOFactory(host=config.PI_IP)
+    IS_HARDWARE_READY = True
+    print("[System] Hardware Connected.")
+    
+    if HAS_ARM:
+        arm.setup(pin_factory=factory)
+        arm.raise_arm()
+
 except Exception as e:
-    print(f"Arm control unavailable: {e}")
-finally:
+    print(f"[System] Hardware Init Failed (Mock Mode): {e}")
+    factory = None
+
+# --- COMPONENTS ---
+
+# 1. WASTE DETECTOR
+waste_detector = WasteDetector()
+
+# 2. LIDAR SCANNER
+class LidarScanner:
+    def __init__(self):
+        self.scan_angles = [-0.6, -0.2, 0.2, 0.6]
+        self.center = 0.0
+        self.current = None
+        
+        if IS_HARDWARE_READY and factory:
+            self.servo = Servo(config.PIN_LIDAR_SERVO, pin_factory=factory,
+                               min_pulse_width=0.5/1000, max_pulse_width=2.5/1000)
+            self.sensor = DistanceSensor(echo=config.PIN_ULTRA_ECHO, trigger=config.PIN_ULTRA_TRIG,
+                                         max_distance=4.0, pin_factory=factory)
+            self.servo.value = self.center
+            self.current = self.center
+        else:
+            self.servo = None
+
+    def get_front_distance(self):
+        if self.servo:
+            if abs(self.current - self.center) > 0.01:
+                self.servo.value = self.center
+                self.current = self.center
+                time.sleep(0.1)
+            return self.sensor.distance * 100
+        return 500.0
+
+    def scan_path(self):
+        print("[Lidar] Scanning path...")
+        dists = []
+        if self.servo:
+            for a in self.scan_angles:
+                self.servo.value = a
+                self.current = a
+                time.sleep(0.2)
+                d = self.sensor.distance * 100
+                dists.append(d)
+                print(f"Angle {a}: {d:.1f}cm")
+            self.servo.value = self.center
+            self.current = self.center
+        return dists
+
+lidar = LidarScanner()
+
+# 3. MOTOR DRIVER
+class MotorDriver:
+    def __init__(self):
+        self.ENA, self.IN1, self.IN2 = 12, 17, 18
+        self.ENB, self.IN3, self.IN4 = 13, 27, 22
+        
+        if IS_HARDWARE_READY and factory:
+            self.l = Motor(forward=self.IN1, backward=self.IN2, enable=self.ENA, pin_factory=factory)
+            self.r = Motor(forward=self.IN3, backward=self.IN4, enable=self.ENB, pin_factory=factory)
+        else:
+            self.l = None
+
+    def move(self, direction, speed=0.5):
+        if not self.l: 
+            print(f"[Mock] Move {direction}")
+            return
+
+        if direction == "up":
+            self.l.forward(speed)
+            self.r.backward(speed)
+        elif direction == "down":
+            self.l.backward(speed)
+            self.r.forward(speed)
+        elif direction == "left":
+            self.l.backward(speed)
+            self.r.backward(speed)
+        elif direction == "right":
+            self.l.forward(speed)
+            self.r.forward(speed)
+
+    def stop(self):
+        if self.l:
+            self.l.stop()
+            self.r.stop()
+
+base = MotorDriver()
+
+# --- GLOBAL CAM ---
+latest_frame = None
+frame_lock = threading.Lock()
+
+def video_stream():
+    global latest_frame
+    cap = cv2.VideoCapture(0) # Use 0 for local webcam/phone if connected via USB/Droidcam
+    # If using IP camera, user might need to adjust. Assuming local for now as per "cv2.imshow".
+    
+    # Try opening specific indices if 0 fails, or URL if provided
+    # Standard: 0
+    
+    while True:
+        ret, frame = cap.read()
+        if ret:
+            with frame_lock:
+                latest_frame = frame
+        time.sleep(0.01)
+
+# --- SCANNING FUNCTIONS ---
+
+def scan_for_waste(frame):
+    if frame is None: return
+    print("[Scan] Checking for WASTE...")
+    detections = waste_detector.detect(frame)
+    if detections:
+        det = detections[0]
+        x1, y1, x2, y2 = map(int, det['xyxy'])
+        cv2.rectangle(frame, (x1,y1), (x2,y2), (0,255,0), 2)
+        print(f"[Scan] Waste Found! Conf: {det['conf']:.2f}")
+        # Optional: Auto-rotate arm to it?
+    else:
+        print("[Scan] No waste found.")
+
+def scan_for_qr(frame):
+    if frame is None: return
+    print("[Scan] Checking for QR...")
+    result = qr.detect_and_decode_qr(frame)
+    if result:
+        text = result[0].get('data','')
+        print(f"[Scan] QR Found: {text}")
+    else:
+        print("[Scan] No QR found.")
+
+
+# --- MAIN LOOP ---
+def main():
+    # Start Video Thread
+    t = threading.Thread(target=video_stream, daemon=True)
+    t.start()
+    
+    print("=== MANUAL CONTROL READY ===")
+    print("Controls:")
+    print("  ARROWS : Drive (Up/Down/Left/Right)")
+    print("  W/S    : Arm Elbow Up/Down")
+    print("  A/D    : Arm Shoulder Fwd/Back")
+    print("  Q/E    : Gripper Catch/Release")
+    print("  F      : Scan Waste")
+    print("  G      : Scan QR")
+    print("  ESC    : Exit")
+    
     try:
-        arm.cleanup()
-    except Exception:
+        while True:
+            with frame_lock:
+                if latest_frame is None:
+                    time.sleep(0.1)
+                    continue
+                frame = latest_frame.copy()
+
+            cv2.imshow("Robot View", frame)
+            
+            key = cv2.waitKey(50) # Responsive enough
+            
+            if key == 27: # ESC
+                break
+            
+            # --- OBSTACLE CHECK ---
+            dist = 500.0
+            try:
+                dist = lidar.get_front_distance()
+            except: pass
+            
+            # --- DRIVE CONTROL ---
+            # Windows KeyCodes (Arrows often extend)
+            # Up: 2490368, Down: 2621440, Left: 2424832, Right: 2555904 (OpenCV specific)
+            # OR simple ord check if mapped differently. 
+            # Safest for generic: use ord for w/s/a/d and check 0/1 for arrows if special.
+            # Using standard defaults:
+            
+            if key == 2490368 or key == 82: # UP
+                if dist < config.SAFE_DIST:
+                    print(f"[Safety] Blocked ({dist:.1f}cm)! Stopping & Scanning...")
+                    base.stop()
+                    lidar.scan_path() # "stop and scan again"
+                else:
+                    base.move("up")
+                    
+            elif key == 2621440 or key == 84: # DOWN
+                base.move("down")
+            elif key == 2424832 or key == 81: # LEFT
+                base.move("left")
+            elif key == 2555904 or key == 83: # RIGHT
+                base.move("right")
+                
+            # --- ARM CONTROL ---
+            elif key == ord('w'): # Arm Raise (Elbow Up)
+                if HAS_ARM: arm._controller.adjust_elbow(0.1)
+            elif key == ord('s'): # Arm Down (Elbow Down)
+                if HAS_ARM: arm._controller.adjust_elbow(-0.1)
+            
+            elif key == ord('a'): # Arm Forward (Shoulder Fwd)
+                if HAS_ARM: arm._controller.adjust_shoulder(0.1)
+            elif key == ord('d'): # Arm Backward (Shoulder Back)
+                if HAS_ARM: arm._controller.adjust_shoulder(-0.1)
+                
+            elif key == ord('q'): # Catch
+                if HAS_ARM: arm.set_gripper("catch")
+            elif key == ord('e'): # Release
+                if HAS_ARM: arm.set_gripper("release")
+                
+            # --- SCANNING ---
+            elif key == ord('f'):
+                scan_for_waste(frame)
+            elif key == ord('g'):
+                scan_for_qr(frame)
+            
+            else:
+                # If no drive key, stop base (Deadman switch style)
+                # But we have `waitKey` delay. 
+                # Better: Stop only if no key was pressed? 
+                # Actually, standard `waitKey` loop requires continuous press.
+                # If we want "hold to move", we need to stop if key is -1.
+                if key == -1:
+                    base.stop()
+
+    except KeyboardInterrupt:
         pass
+    finally:
+        print("Shutdown...")
+        base.stop()
+        if HAS_ARM: arm.cleanup()
+        cv2.destroyAllWindows()
+
+if __name__ == "__main__":
+    main()

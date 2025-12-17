@@ -76,6 +76,20 @@ class ArmController:
         self.base_servo.value = servo_value
         return servo_value
 
+    def adjust_shoulder(self, delta: float) -> float:
+        """Adjust shoulder servo by delta."""
+        if not self.shoulder_servo: return 0.0
+        new_val = self._clamp(self.shoulder_servo.value + delta)
+        self.shoulder_servo.value = new_val
+        return new_val
+
+    def adjust_elbow(self, delta: float) -> float:
+        """Adjust elbow servo by delta."""
+        if not self.elbow_servo: return 0.0
+        new_val = self._clamp(self.elbow_servo.value + delta)
+        self.elbow_servo.value = new_val
+        return new_val
+    
     def cleanup(self) -> None:
         """Detach servos to de-energize."""
         try:
