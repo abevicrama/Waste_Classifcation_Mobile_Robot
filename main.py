@@ -1,6 +1,7 @@
 import cv2
 import numpy as np
 import time
+import threading
 from camera_feed import CameraServer
 import qr
 from map_manager import map_manager
@@ -58,31 +59,26 @@ except Exception as e:
     factory = None
 
 # --- GLOBAL MODULES ---
+# --- GLOBAL MODULES ---
 waste_detector = WasteDetector()
-# Server HTML is imported from camera_feed usually, but we can pass our own index_html if we want custom UI
-# Using default for now or we can reuse INDEX_HTML from path_decide.py if we want the sliders.
-# For simplicity, reusing the camera_feed defaults but adding the sliders via JS would require copy-pasting the HTML.
-# To keep this clean, I will assume the CameraServer default HTML is sufficient or user receives the 'steering_update' event.
-# Actually, the user's HTML in path_decide.py had useful UI. I should probably use that.
-# Copying INDEX_HTML from path_decide.py (Condensed)
+
+# Minimal HTML: Just sends video, receives nothing (except maybe status text if we kept it, but user said "only video input")
+# We keep the status text just for basic connectivity feedback on the phone screen.
 INDEX_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Robot Control Center</title>
+    <title>Robot Cam</title>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.0.1/socket.io.js"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <style>
-        body { background-color: #111; color: white; text-align: center; font-family: sans-serif; }
-        video { width: 90%; max-width: 640px; border: 2px solid #555; }
-        #status { font-size: 1.5em; color: cyan; margin: 10px; }
-        #location { font-size: 1.2em; color: yellow; }
+        body { background-color: #000; color: #fff; text-align: center; }
+        video { width: 100%; max-width: 480px; transform: scaleX(1); }
+        #status { color: lime; font-family: monospace; }
     </style>
 </head>
 <body>
-    <h1>Robot Control Center</h1>
-    <div id="status">Connecting...</div>
-    <div id="location">Loc: Unknown</div>
+    <div id="status">Ready</div>
     <video id="videoInput" autoplay playsinline muted></video>
     <canvas id="canvasInput" style="display:none;"></canvas>
     <script>
@@ -91,25 +87,20 @@ INDEX_HTML = """
         const canvas = document.getElementById('canvasInput');
         const ctx = canvas.getContext('2d');
         const statusEl = document.getElementById('status');
-        const locEl = document.getElementById('location');
 
-        socket.on('connect', () => { statusEl.innerText = "System Ready"; startCamera(); });
-        socket.on('disconnect', () => { statusEl.innerText = "Disconnected! Reconnecting..."; setTimeout(reload, 1000); });
-        
-        function reload() {
-            fetch(window.location.href, { method: 'HEAD' }).then(r => { if(r.ok) window.location.reload(); else setTimeout(reload, 1000); }).catch(e => setTimeout(reload, 1000));
-        }
-
-        socket.on('steering_update', (data) => {
-            statusEl.innerText = data.command + " | " + data.motion;
-            if(data.location) locEl.innerText = "Loc: " + data.location;
-        });
+        socket.on('connect', () => { statusEl.innerText = "Connected"; startCamera(); });
+        socket.on('disconnect', () => { statusEl.innerText = "Disconnected"; });
 
         function startCamera() {
-            navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } }).then(stream => {
-                video.srcObject = stream;
-                setInterval(sendFrame, 100);
-            });
+            navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } })
+                .then(stream => {
+                    video.srcObject = stream;
+                    setInterval(sendFrame, 100); // 10 FPS
+                })
+                .catch(err => {
+                    statusEl.innerText = "Cam Error: " + err;
+                    alert("Camera Error: " + err);
+                });
         }
         function sendFrame() {
             if (!video.videoWidth) return;
@@ -124,56 +115,7 @@ INDEX_HTML = """
 
 server = CameraServer(port=config.PORT, ssl_cert=config.SSL_CERT, ssl_key=config.SSL_KEY, index_html=INDEX_HTML)
 
-# --- LIDAR LOGIC (COPIED/ADAPTED) ---
-class LidarScanner:
-    def __init__(self):
-        self.servo_val = -0.65
-        self.scan_dir = 0.1
-        self.min_val = -0.65
-        self.max_val = 0.65
-        self.state = "IDLE"
-        self.scan_data = []
-        
-        if IS_HARDWARE_READY and factory:
-            self.servo = Servo(config.PIN_LIDAR_SERVO, pin_factory=factory,
-                               min_pulse_width=0.5/1000, max_pulse_width=2.5/1000)
-            self.sensor = DistanceSensor(echo=config.PIN_ULTRA_ECHO, trigger=config.PIN_ULTRA_TRIG,
-                                         max_distance=config.LIDAR_MAX_DIST, pin_factory=factory)
-            self.servo.value = self.servo_val
-        else:
-            self.servo = None
-
-    def start_scan(self):
-        self.state = "FORWARD"
-        self.scan_data = []
-        self.servo_val = self.min_val
-        self.scan_dir = 0.1
-        if self.servo: self.servo.value = self.servo_val
-
-    def tick(self):
-        dist = 2.5
-        if self.state in ["DONE", "IDLE"]: return self.state, None, self.scan_data
-        
-        if self.servo: dist = self.sensor.distance
-        
-        deg_est = (self.servo_val - self.min_val) / (self.max_val - self.min_val) * 120 + 30
-        self.scan_data.append((deg_est, dist))
-        
-        self.servo_val += self.scan_dir
-        if self.state == "FORWARD":
-            if self.servo_val >= self.max_val:
-                self.servo_val = self.max_val
-                self.scan_dir = -0.1
-                self.state = "BACKWARD"
-        elif self.state == "BACKWARD":
-            if self.servo_val <= self.min_val:
-                self.servo_val = self.min_val
-                self.state = "DONE"
-        
-        if self.servo: self.servo.value = self.servo_val
-        return self.state, dist, self.scan_data
-
-# --- VISUAL PROCESSING (From path_decide.py) ---
+# --- VISUAL PROCESSING ---
 hsv_lower = np.array([0, 0, 0])      
 hsv_upper = np.array([0, 0, 0])
 prev_gray = None
@@ -186,7 +128,8 @@ def compute_optical_flow(gray_frame):
     
     if prev_gray is None:
         prev_gray = gray_frame
-        return motion_status, avg_speed, gray_frame
+        # Return zero flow to prevent unpacking error
+        return motion_status, avg_speed, np.zeros((gray_frame.shape[0], gray_frame.shape[1], 2), dtype=np.float32)
     
     # Calculate Optical Flow (Farneback)
     flow = cv2.calcOpticalFlowFarneback(prev_gray, gray_frame, None, 0.5, 3, 15, 3, 5, 1.2, 0)
@@ -244,32 +187,70 @@ def detect_path_and_flow(frame):
         
     return combined_mask, vis_img, motion_status, speed
 
+# --- LIDAR LOGIC (OPTIMIZED) ---
+class LidarScanner:
+    def __init__(self):
+        # Angles for 4-point scan (Left to Right)
+        # Assuming Servo range -1 (Right) to 1 (Left) or similar. 
+        # Code used: min -0.65, max 0.65.
+        # Let's pick 4 evenly spaced points: -0.6, -0.2, 0.2, 0.6
+        self.scan_angles = [-0.6, -0.2, 0.2, 0.6] 
+        self.center_angle = 0.0 # Forward
+        
+        if IS_HARDWARE_READY and factory:
+            self.servo = Servo(config.PIN_LIDAR_SERVO, pin_factory=factory,
+                               min_pulse_width=0.5/1000, max_pulse_width=2.5/1000)
+            self.sensor = DistanceSensor(echo=config.PIN_ULTRA_ECHO, trigger=config.PIN_ULTRA_TRIG,
+                                         max_distance=config.LIDAR_MAX_DIST, pin_factory=factory)
+            self.servo.value = self.center_angle
+        else:
+            self.servo = None
+
+    def get_front_distance(self):
+        """Quick check of front distance."""
+        if self.servo:
+            self.servo.value = self.center_angle # Look Forward
+            time.sleep(0.1) # Wait for servo
+            return self.sensor.distance * 100 # Convert to cm
+        return 500.0 # Mock infinite
+
+    def scan_four_angles(self):
+        """Blocking scan of 4 angles."""
+        distances = []
+        if not self.servo:
+            return [500, 500, 500, 500] # Mock
+        
+        for angle in self.scan_angles:
+            self.servo.value = angle
+            time.sleep(0.2) # Wait for move
+            d = self.sensor.distance * 100 # cm
+            distances.append(d)
+        
+        # Reset to center
+        self.servo.value = self.center_angle
+        return distances
 
 lidar = LidarScanner()
 
 # --- HELPER FUNCTIONS ---
-def analyze_navigation(scan_data):
-    # Same logic as path_decide (Simple Sector Analysis)
-    left = [d for a, d in scan_data if 30 <= a < 70]
-    center = [d for a, d in scan_data if 70 <= a < 110]
-    right = [d for a, d in scan_data if 110 <= a <= 150]
+def analyze_scan(distances):
+    # distances: [Right-ish, ... Left-ish] or vice versa depending on servo wiring.
+    # Typically -ve is Right, +ve is Left or vice versa. 
+    # Let's assume index 0,1 are Right/Center-Right, 2,3 are Center-Left/Left.
     
-    l_avg = np.mean(left) if left else 0
-    c_avg = np.mean(center) if center else 0
-    r_avg = np.mean(right) if right else 0
+    # Simple logic: Go where it is open.
+    left_avg = sum(distances[2:]) / 2
+    right_avg = sum(distances[:2]) / 2
     
-    if c_avg > config.SAFE_DISTANCE: return "FORWARD", "Path Clear"
-    if l_avg > r_avg and l_avg > config.SAFE_DISTANCE: return "LEFT", "Avoidance"
-    if r_avg > l_avg and r_avg > config.SAFE_DISTANCE: return "RIGHT", "Avoidance"
-    return "STOP", "Blocked"
+    if left_avg > 20 and left_avg > right_avg: return "LEFT"
+    if right_avg > 20: return "RIGHT"
+    return "BLOCKED" # Both blocked
 
 # --- MOTOR CONTROLLER ---
 try:
     from gpiozero import Motor
-    
     class MotorDriver:
         def __init__(self):
-            # Use pins from base_controller_new but with 'factory'
             self.ENA = 12
             self.IN1 = 17
             self.IN2 = 18
@@ -278,7 +259,6 @@ try:
             self.IN4 = 22
             
             if IS_HARDWARE_READY and factory:
-                print("[Motor] Initializing with Remote Factory...")
                 self.left_motor = Motor(forward=self.IN1, backward=self.IN2, enable=self.ENA, pin_factory=factory)
                 self.right_motor = Motor(forward=self.IN3, backward=self.IN4, enable=self.ENB, pin_factory=factory)
             else:
@@ -289,225 +269,158 @@ try:
             if self.left_motor:
                 self.left_motor.forward(speed)
                 self.right_motor.backward(speed)
-            else:
-                print(f"MOCK: Forward {speed}")
+            else: print(f"MOCK: Forward {speed}")
 
         def move_backward(self, speed):
             if self.left_motor:
                 self.left_motor.backward(speed)
                 self.right_motor.forward(speed)
-            else:
-                print(f"MOCK: Backward {speed}")
+            else: print(f"MOCK: Backward {speed}")
         
         def turn_left(self, speed, bias):
             if self.left_motor:
                 self.left_motor.backward(speed * bias)
                 self.right_motor.backward(speed)
-            else:
-                print(f"MOCK: Left {speed}")
+            else: print(f"MOCK: Left {speed}")
 
         def turn_right(self, speed, bias):
             if self.left_motor:
                 self.left_motor.forward(speed)
                 self.right_motor.forward(speed * bias)
-            else:
-                print(f"MOCK: Right {speed}")
+            else: print(f"MOCK: Right {speed}")
 
         def stop(self):
             if self.left_motor:
                 self.left_motor.stop()
                 self.right_motor.stop()
-            else:
-                print("MOCK: Stop")
+            else: print("MOCK: Stop")
 
     base = MotorDriver()
 
 except Exception as e:
-    print(f"[Motor] Init Error: {e}. Mocking.")
-    class MockBase:
-        def move_forward(self, speed): print(f"MOCK: Forward {speed}")
-        def move_backward(self, speed): print(f"MOCK: Backward {speed}")
-        def turn_left(self, speed, bias): print(f"MOCK: Left {speed}")
-        def turn_right(self, speed, bias): print(f"MOCK: Right {speed}")
-        def stop(self): print("MOCK: Stop")
-    base = MockBase()
+    print(f"[Motor] Init Error: {e}")
+    base = None
 
+# --- MAIN LOOP CONSTANTS ---
+SAFE_FRONT_DIST = 23.0 # cm
+BACKWARD_TIME = 1.0 # Seconds to move back 10cm (approx)
+TURN_TIME = 0.5
 
-# --- MAIN LOOP ---
-frame_count = 0
-final_decision = None
-decision_start_time = 0
-MOVE_DURATION = 0.5 # Short bursts for safety
-MOVE_SPEED = 0.5
-TURN_POWER = 0.5
-TURN_BIAS = 1.0
+# --- GLOBAL STATE ---
+latest_frame = None
+frame_lock = threading.Lock()
+running = True
 
 @server.on_frame
 def process_frame(frame):
-    global frame_count, final_decision, decision_start_time
-    
-    current_time = time.time()
-    
-    # 1. Clone clean frame (Used later for dashboard)
-    clean_frame = frame.copy()
-    
-    # 2. Waste Detection (Priority) - Modifies 'frame' with boxes
-    detections = waste_detector.detect(frame)
-    if detections:
-        print(f"[Main] Detections: {len(detections)}")
-    if detections:
-        # WASTE FOUND! 
-        det = detections[0]
-        label = f"Waste ({det['conf']:.2f})"
-        
-        # Calculate Position
-        cx = (det['xyxy'][0] + det['xyxy'][2]) / 2
-        px = (cx / det['img_width']) * 100
-        
-        command = "STOP"
-        status = f"WASTE FOUND! Arm -> {px:.1f}%"
-        location_info = "Waste Found"
-        
-        # Stop Motors
-        base.stop()
-        
-        # Draw Box
-        x1, y1, x2, y2 = map(int, det['xyxy'])
-        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-        
-        # Rotate Arm
-        # Rotate Arm & Catch Sequence
-        if HAS_ARM and IS_HARDWARE_READY:
-             try: 
-                 arm.rotate_stage_percent(px)
-                 time.sleep(1.0)
-                 
-                 arm.lower_arm()
-                 
-                 arm.set_gripper("catch")
-                 time.sleep(1.0)
-                 
-                 arm.raise_arm()
-             except Exception as e: 
-                 print(f"[Arm] Error: {e}")
-        
-        # Reset Decision State so we don't move blindly after waste handling
-        final_decision = None
-        lidar.state = "IDLE" 
-        
-    else:
-        # NAVIGATION / SCANNING
-        command = "STOP"
-        status = "Idle"
-        location_info = "Unknown"
+    global latest_frame
+    with frame_lock:
+        latest_frame = frame.copy()
 
-        # Check Location
-        try:
-            qrs = qr.detect_and_decode_qr(frame)
-            if qrs:
-                qr_text = qrs[0].get("data", "")
-                if qr_text:
-                    node = map_manager.get_node_by_qr(qr_text)
-                    location_info = f"Known: {qr_text}" if node else f"New: {qr_text}"
-        except: pass
-
-        # State Machine for Navigation
-        if final_decision:
-            # We have a decision, execute it for MOVE_DURATION
-            if current_time - decision_start_time < MOVE_DURATION:
-                command = final_decision
-                status = f"Executing {final_decision}"
-                
-                # EXECUTE MOTOR COMMANDS
-                if command == "FORWARD":
-                    base.move_forward(MOVE_SPEED)
-                elif command == "LEFT":
-                    base.turn_left(TURN_POWER, TURN_BIAS)
-                elif command == "RIGHT":
-                    base.turn_right(TURN_POWER, TURN_BIAS)
-                else:
-                    base.stop()
-            else:
-                # Time is up, stop and rescan
-                base.stop()
-                final_decision = None
-                command = "STOP"
-                lidar.start_scan()
+def robot_control_loop():
+    global latest_frame, final_decision, decision_start_time
+    print("[Thread] Robot Logic Started")
+    
+    while running:
+        # Get Frame safely
+        with frame_lock:
+            if latest_frame is None:
+                time.sleep(0.01)
+                continue
+            frame = latest_frame.copy()
+        
+        # 1. Visualization
+        if config.SHOW_PREVIEW:
+            cv2.imshow("Robot View", frame)
         else:
-            # Scanning Phase - Ensure stopped
+            cv2.imshow("Robot View", frame)
+        
+        key = cv2.waitKey(1)
+        if key == 27: # ESC
+            break
+        
+        # 2. Priority: Detections (Waste / QR)
+        detections = waste_detector.detect(frame)
+        qrs = qr.detect_and_decode_qr(frame)
+        
+        if detections:
+            # --- HANDLE WASTE ---
+            base.stop() # STOP IMMEDIATELY
+            det = detections[0]
+            cx = (det['xyxy'][0] + det['xyxy'][2]) / 2
+            px = (cx / det['img_width']) * 100
+            x1, y1, x2, y2 = map(int, det['xyxy'])
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+            cv2.imshow("Robot View", frame)
+            cv2.waitKey(1)
+            
+            # Rotate Arm & Catch Sequence
+            if HAS_ARM and IS_HARDWARE_READY:
+                 try: 
+                     arm.rotate_stage_percent(px)
+                     time.sleep(1.0)
+                     arm.lower_arm()
+                     arm.set_gripper("catch")
+                     time.sleep(1.0)
+                     arm.raise_arm()
+                 except Exception as e: 
+                     print(f"[Arm] Error: {e}")
+            
+            # Reset
+            base.stop()
+
+        elif qrs:
+            # --- HANDLE QR ---
+            base.stop() # STOP IMMEDIATELY
+            qr_text = qrs[0].get("data", "")
+            print(f"QR Found: {qr_text} - Adding to map")
+            map_manager.add_node(qr_text, [], frame)
             base.stop()
             
-            if lidar.state == "IDLE": lidar.start_scan()
-            
-            l_state, l_dist, scan_data = lidar.tick()
-            status = f"Scanning ({len(scan_data)} pts)"
-            
-            if l_state == "DONE":
-                # Map & Decide
-                qr_tag = qrs[0].get("data","") if qrs else ""
-                map_manager.add_node(qr_tag, scan_data, frame)
+        else:
+            # 3. Navigation Decision
+            # Get Front Distance (Quick w/ Lidar)
+            try:
+                front_dist = lidar.get_front_distance()
+            except Exception:
+                front_dist = 0 # Fail-safe to blocked
+
+            if front_dist > SAFE_FRONT_DIST:
+                 # --- PATH CLEAR (Lidar) -> FORWARD ---
+                 base.move_forward(0.5)
+            else:
+                # --- PATH BLOCKED -> RECOVERY ---
+                base.stop()
                 
-                final_decision, reason = analyze_navigation(scan_data)
-                print(f"Decision: {final_decision} ({reason})")
+                # Backward -> Scan -> Turn
+                base.move_backward(0.5)
+                time.sleep(BACKWARD_TIME)
+                base.stop()
                 
-                decision_start_time = time.time()
-
-
-    # Create Dashboard Data (Always update data, throttle video)
-    waste_detected = False
-    bin_detected = False 
-    if detections: waste_detected = True
-    
-    server.emit('dashboard_update', {
-        'waste_detected': waste_detected,
-        'bin_count': 0,
-        'bin_detected': bin_detected
-    })
-
-    # --- VISUALIZATION THROTTLING (Every 3rd frame) ---
-    if frame_count % 3 == 0:
-        # Encode Params: JPEG Quality 40
-        encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 40]
-
-        # 1. Raw Video Feed
-        try:
-            # Resize if too huge (optional, assuming 640x480 input, 320x240 is better for dashboard)
-            small_clean = cv2.resize(clean_frame, (320, 240))
-            _, buffer = cv2.imencode('.jpg', small_clean, encode_param)
-            raw_b64 = base64.b64encode(buffer).decode('utf-8')
-            server.emit('raw_video_feed', f"data:image/jpeg;base64,{raw_b64}")
-        except Exception: pass
-
-        # 2. HSV/Flow Output
-        try:
-            _, hsv_img, _, _ = detect_path_and_flow(frame)
-            small_hsv = cv2.resize(hsv_img, (320, 240))
-            _, h_buffer = cv2.imencode('.jpg', small_hsv, encode_param)
-            hsv_b64 = base64.b64encode(h_buffer).decode('utf-8')
-            server.emit('hsv_frame', f"data:image/jpeg;base64,{hsv_b64}")
-        except Exception as e:
-             pass # print(f"Vis Error: {e}")
-
-        # 3. Detection Feed
-        try:
-            # Frame already has boxes drawn
-            small_det = cv2.resize(frame, (320, 240))
-            _, buffer = cv2.imencode('.jpg', small_det, encode_param)
-            det_b64 = base64.b64encode(buffer).decode('utf-8')
-            server.emit('video_feed', f"data:image/jpeg;base64,{det_b64}")
-        except Exception: pass
-
-    # Emit Update
-    server.emit('steering_update', {
-        'command': command, 
-        'motion': status,
-        'location': location_info
-    })
-    
-    if config.SHOW_PREVIEW:
-        cv2.imshow("Main Preview", frame)
-        cv2.waitKey(1)
-
+                # Scan 4 Angles
+                distances = lidar.scan_four_angles()
+                direction = analyze_scan(distances)
+                
+                if direction == "LEFT":
+                    base.turn_left(0.6, 1.0)
+                    time.sleep(TURN_TIME)
+                elif direction == "RIGHT":
+                    base.turn_right(0.6, 1.0)
+                    time.sleep(TURN_TIME)
+                else:
+                    # Blocked both sides -> Back again
+                    base.move_backward(0.5)
+                    time.sleep(BACKWARD_TIME)
+                
+                base.stop()
 
 if __name__ == '__main__':
-    server.run()
+    # Start Robot Thread
+    t = threading.Thread(target=robot_control_loop, daemon=True)
+    t.start()
+    
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        running = False
+
