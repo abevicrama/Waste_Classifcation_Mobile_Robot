@@ -73,7 +73,7 @@ class ArmController:
 
     def rotate_stage_percent(self, percent: float) -> float:
         p = max(0.0, min(100.0, float(percent)))
-        servo_value = (p / 50.0) - 1.0 
+        servo_value = 1.0 - (p / 50.0) # Inverted: 100% -> -1.0, 0% -> 1.0 
         servo_value = self._clamp(servo_value)
         self.base_servo.value = servo_value
         return servo_value

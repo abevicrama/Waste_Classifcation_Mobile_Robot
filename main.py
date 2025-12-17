@@ -191,11 +191,9 @@ def detect_path_and_flow(frame):
 class LidarScanner:
     def __init__(self):
         # Angles for 4-point scan (Left to Right)
-        # Assuming Servo range -1 (Right) to 1 (Left) or similar. 
-        # Code used: min -0.65, max 0.65.
-        # Let's pick 4 evenly spaced points: -0.6, -0.2, 0.2, 0.6
         self.scan_angles = [-0.6, -0.2, 0.2, 0.6] 
         self.center_angle = 0.0 # Forward
+        self.current_angle = None # Track current position
         
         if IS_HARDWARE_READY and factory:
             self.servo = Servo(config.PIN_LIDAR_SERVO, pin_factory=factory,
@@ -203,14 +201,21 @@ class LidarScanner:
             self.sensor = DistanceSensor(echo=config.PIN_ULTRA_ECHO, trigger=config.PIN_ULTRA_TRIG,
                                          max_distance=config.LIDAR_MAX_DIST, pin_factory=factory)
             self.servo.value = self.center_angle
+            self.current_angle = self.center_angle
         else:
             self.servo = None
 
     def get_front_distance(self):
-        """Quick check of front distance."""
+        """Quick check of front distance. Optimized to skip sleep if already centered."""
         if self.servo:
-            self.servo.value = self.center_angle # Look Forward
-            time.sleep(0.1) # Wait for servo
+            if abs(self.current_angle - self.center_angle) > 0.01:
+                self.servo.value = self.center_angle
+                self.current_angle = self.center_angle
+                time.sleep(0.1) # Wait only if moving
+            
+            # User requested ~100ms interval for stability? 
+            # If we skip sleep, we get data instantly. 
+            # The sensor updates in background. This is optimal.
             return self.sensor.distance * 100 # Convert to cm
         return 500.0 # Mock infinite
 
@@ -222,12 +227,14 @@ class LidarScanner:
         
         for angle in self.scan_angles:
             self.servo.value = angle
+            self.current_angle = angle
             time.sleep(0.2) # Wait for move
             d = self.sensor.distance * 100 # cm
             distances.append(d)
         
         # Reset to center
         self.servo.value = self.center_angle
+        self.current_angle = self.center_angle
         return distances
 
 lidar = LidarScanner()
@@ -302,7 +309,7 @@ except Exception as e:
     base = None
 
 # --- MAIN LOOP CONSTANTS ---
-SAFE_FRONT_DIST = 23.0 # cm
+SAFE_FRONT_DIST = 40.0 # cm (Updated as per user request)
 BACKWARD_TIME = 1.0 # Seconds to move back 10cm (approx)
 TURN_TIME = 0.5
 
@@ -339,80 +346,121 @@ def robot_control_loop():
         if key == 27: # ESC
             break
         
-        # 2. Priority: Detections (Waste / QR)
-        detections = waste_detector.detect(frame)
-        qrs = qr.detect_and_decode_qr(frame)
+        # --- 1. PRIORITY SAFETY CHECK (ULTRASONIC / LIDAR) ---
+        # "Check through ultrasonic, then stop and scan by camera"
+        try:
+             front_dist = lidar.get_front_distance()
+        except Exception:
+             front_dist = 0.0
+
+        # --- A. OBSTACLE ENCOUNTERED ---
+        if front_dist < SAFE_FRONT_DIST:
+             # STOP IMMEDIATELY
+             base.stop()
+             
+             # Scan Camera while stopped (to see if it's waste)
+             if latest_frame is not None:
+                 det_frame = latest_frame.copy()
+                 detections = waste_detector.detect(det_frame)
+                 qrs = qr.detect_and_decode_qr(det_frame)
+                 
+                 found_something = False
+                 
+                 # Handle Waste
+                 if detections:
+                     found_something = True
+                     det = detections[0]
+                     cx = (det['xyxy'][0] + det['xyxy'][2]) / 2
+                     px = (cx / det['img_width']) * 100
+                     
+                     # Arm Sequence
+                     if HAS_ARM and IS_HARDWARE_READY:
+                         try:
+                             arm.set_gripper("release")
+                             time.sleep(1.0) 
+                             arm.rotate_stage_percent(px)
+                             time.sleep(1.0)
+                             arm.lower_arm()
+                             time.sleep(1.0)
+                             arm.set_gripper("catch")
+                             time.sleep(1.0)
+                             arm.raise_arm()
+                         except Exception as e: 
+                             print(f"[Arm] Error: {e}")
+                 
+                 # Handle QR
+                 elif qrs:
+                     found_something = True
+                     qr_text = qrs[0].get("data", "")
+                     print(f"QR Found: {qr_text} - Adding to map")
+                     map_manager.add_node(qr_text, [], det_frame)
+
+                 if found_something:
+                     continue # Loop back to check distance again
+
+             # If we are here, it's a real obstacle, not waste.
+             # --- RECOVERY ---
+             print("[Nav] Blocked ({:.1f}cm). Starting Recovery...".format(front_dist))
+             base.move_backward(0.5)
+             time.sleep(BACKWARD_TIME)
+             base.stop()
+             
+             distances = lidar.scan_four_angles()
+             direction = analyze_scan(distances)
+             
+             if direction == "LEFT":
+                 base.turn_left(0.6, 1.0)
+                 time.sleep(TURN_TIME)
+             elif direction == "RIGHT":
+                 base.turn_right(0.6, 1.0)
+                 time.sleep(TURN_TIME)
+             else:
+                 base.move_backward(0.5)
+                 time.sleep(BACKWARD_TIME)
+             
+             base.stop()
         
-        if detections:
-            # --- HANDLE WASTE ---
-            base.stop() # STOP IMMEDIATELY
-            det = detections[0]
-            cx = (det['xyxy'][0] + det['xyxy'][2]) / 2
-            px = (cx / det['img_width']) * 100
-            x1, y1, x2, y2 = map(int, det['xyxy'])
-            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-            cv2.imshow("Robot View", frame)
-            cv2.waitKey(1)
-            
-            # Rotate Arm & Catch Sequence
-            if HAS_ARM and IS_HARDWARE_READY:
-                 try: 
-                     arm.rotate_stage_percent(px)
-                     time.sleep(1.0)
-                     arm.lower_arm()
-                     arm.set_gripper("catch")
-                     time.sleep(1.0)
-                     arm.raise_arm()
-                 except Exception as e: 
-                     print(f"[Arm] Error: {e}")
-            
-            # Reset
-            base.stop()
-
-        elif qrs:
-            # --- HANDLE QR ---
-            base.stop() # STOP IMMEDIATELY
-            qr_text = qrs[0].get("data", "")
-            print(f"QR Found: {qr_text} - Adding to map")
-            map_manager.add_node(qr_text, [], frame)
-            base.stop()
-            
+        # --- B. PATH CLEAR ---
         else:
-            # 3. Navigation Decision
-            # Get Front Distance (Quick w/ Lidar)
-            try:
-                front_dist = lidar.get_front_distance()
-            except Exception:
-                front_dist = 0 # Fail-safe to blocked
+             # Path is clear (> 40cm). 
+             # Check for Waste/QR mid-stride (or stop to catch if found).
+             if latest_frame is not None:
+                 det_frame = latest_frame.copy()
+                 detections = waste_detector.detect(det_frame)
+                 qrs = qr.detect_and_decode_qr(det_frame)
+                 
+                 if detections:
+                     # Found Waste -> STOP & Handle
+                     base.stop()
+                     det = detections[0]
+                     cx = (det['xyxy'][0] + det['xyxy'][2]) / 2
+                     px = (cx / det['img_width']) * 100
+                     
+                     if HAS_ARM and IS_HARDWARE_READY:
+                         try:
+                             arm.set_gripper("release")
+                             time.sleep(1.0) 
+                             arm.rotate_stage_percent(px)
+                             time.sleep(1.0)
+                             arm.lower_arm()
+                             time.sleep(1.0)
+                             arm.set_gripper("catch")
+                             time.sleep(1.0)
+                             arm.raise_arm()
+                         except Exception as e: 
+                             print(f"[Arm] Error: {e}")
+                     continue
 
-            if front_dist > SAFE_FRONT_DIST:
-                 # --- PATH CLEAR (Lidar) -> FORWARD ---
-                 base.move_forward(0.5)
-            else:
-                # --- PATH BLOCKED -> RECOVERY ---
-                base.stop()
-                
-                # Backward -> Scan -> Turn
-                base.move_backward(0.5)
-                time.sleep(BACKWARD_TIME)
-                base.stop()
-                
-                # Scan 4 Angles
-                distances = lidar.scan_four_angles()
-                direction = analyze_scan(distances)
-                
-                if direction == "LEFT":
-                    base.turn_left(0.6, 1.0)
-                    time.sleep(TURN_TIME)
-                elif direction == "RIGHT":
-                    base.turn_right(0.6, 1.0)
-                    time.sleep(TURN_TIME)
-                else:
-                    # Blocked both sides -> Back again
-                    base.move_backward(0.5)
-                    time.sleep(BACKWARD_TIME)
-                
-                base.stop()
+                 elif qrs:
+                     # Found QR -> STOP & Handle
+                     base.stop()
+                     qr_text = qrs[0].get("data", "")
+                     print(f"QR Found: {qr_text} - Adding to map")
+                     map_manager.add_node(qr_text, [], det_frame)
+                     continue
+            
+             # If nothing found -> KEEP MOVING
+             base.move_forward(0.5)
 
 if __name__ == '__main__':
     # Start Robot Thread
@@ -422,5 +470,11 @@ if __name__ == '__main__':
     try:
         server.run()
     except KeyboardInterrupt:
+        pass
+    finally:
         running = False
+        print("[System] Stopping...")
+        if base:
+            base.stop()
+        print("[System] Shutdown Complete")
 
